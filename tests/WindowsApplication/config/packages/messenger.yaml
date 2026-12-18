@@ -3,3 +3,4 @@ framework:
         failure_transport: failed
         transports:
             failed: 'in-memory://'
+            async: 'in-memory://'
