@@ -6,6 +6,7 @@ namespace Win32ServiceBundle\Tests\Unit\MessengerIntegration;
 
 require_once \dirname(__DIR__, 2).'/Win32serviceState.php';
 
+use Doctrine\DBAL\Connection as DbalConnection;
 use Doctrine\DBAL\Driver\Connection;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Messenger\MessageBusInterface;
@@ -62,10 +63,10 @@ final class FaillureRetryMessageTest extends KernelTestCase
         // Connection::reject(), which also deletes the row) and a new envelope is
         // scheduled for retry, so only that pending retry message remains, undelivered.
         $c = $connexion->query('SELECT count(*) FROM messenger_messages WHERE queue_name = \'default\' AND delivered_at IS NULL');
-        $this->assertSame(1, (int) $c->fetchOne());
+        $this->assertSame(1, (int) $c->fetchOne(), $this->dumpMessages($connexion));
 
         $c = $connexion->query('SELECT count(*) FROM messenger_messages WHERE queue_name = \'default\' AND delivered_at IS NOT NULL');
-        $this->assertSame(0, (int) $c->fetchOne());
+        $this->assertSame(0, (int) $c->fetchOne(), $this->dumpMessages($connexion));
 
         $msrRefrection = new \ReflectionClass(AbstractServiceRunner::class);
         $stopRequestedProperty = $msrRefrection->getProperty('stopRequested');
@@ -73,7 +74,7 @@ final class FaillureRetryMessageTest extends KernelTestCase
         Win32serviceState::reset();
         $stopRequestedProperty->setValue($runner, false);
 
-        usleep(1_500_000);
+        $this->waitForRetryToBeAvailable($connexion);
 
         $runner->doRun(1, 0);
         $connexion->commit();
@@ -82,9 +83,36 @@ final class FaillureRetryMessageTest extends KernelTestCase
         // The retry attempt also fails and has exhausted max_retries, so the message is rejected
         // from the 'default' queue (removing the row) and sent to the 'failed' transport instead.
         $c = $connexion->query('SELECT count(*) FROM messenger_messages WHERE queue_name = \'default\' AND delivered_at IS NOT NULL');
-        $this->assertSame(0, (int) $c->fetchOne());
+        $this->assertSame(0, (int) $c->fetchOne(), $this->dumpMessages($connexion));
 
         $c = $connexion->query('SELECT count(*) FROM messenger_messages WHERE queue_name = \'failed\' AND delivered_at IS NULL');
-        $this->assertSame(1, (int) $c->fetchOne());
+        $this->assertSame(1, (int) $c->fetchOne(), $this->dumpMessages($connexion));
+    }
+
+    /**
+     * Wait (up to 10s) until the pending retry message is due, instead of a fixed sleep.
+     */
+    private function waitForRetryToBeAvailable(DbalConnection $connexion): void
+    {
+        $deadline = microtime(true) + 10;
+        do {
+            $c = $connexion->query(
+                'SELECT count(*) FROM messenger_messages WHERE queue_name = \'default\' AND delivered_at IS NULL AND available_at > \''.gmdate('Y-m-d H:i:s').'\''
+            );
+            if (0 === (int) $c->fetchOne()) {
+                // Doctrine transport compares at second precision: leave a small margin.
+                usleep(200_000);
+
+                return;
+            }
+            usleep(100_000);
+        } while (microtime(true) < $deadline);
+    }
+
+    private function dumpMessages(DbalConnection $connexion): string
+    {
+        $rows = $connexion->query('SELECT id, queue_name, created_at, available_at, delivered_at FROM messenger_messages ORDER BY id')->fetchAllAssociative();
+
+        return 'messenger_messages (now UTC '.gmdate('Y-m-d H:i:s').'): '.json_encode($rows);
     }
 }
